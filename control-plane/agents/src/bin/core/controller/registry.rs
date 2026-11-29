@@ -30,7 +30,7 @@ use std::{
     collections::HashMap,
     future::Future,
     ops::{Deref, DerefMut},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 use stor_port::{
     pstor::{
@@ -78,6 +78,8 @@ pub(crate) struct RegistryInner<S: Store> {
     nodes: NodesMapLocked,
     /// spec (aka desired state) of the various resources.
     specs: ResourceSpecsLocked,
+    /// Registration can create or remove the spec, so its lock must outlive the map entry.
+    registrations: parking_lot::Mutex<HashMap<String, Weak<Mutex<()>>>>,
     health: Option<VolumeHealthWatcher>,
     /// period to refresh the cache.
     cache_period: std::time::Duration,
@@ -207,6 +209,7 @@ impl Registry {
             inner: Arc::new(RegistryInner {
                 nodes: Default::default(),
                 specs: ResourceSpecsLocked::new(),
+                registrations: Default::default(),
                 health: if no_volume_health {
                     None
                 } else {
@@ -825,6 +828,25 @@ impl Registry {
                 .collect(),
             false => vec![],
         }
+    }
+
+    /// Serialize registration and deregistration for a node, including its first and last writes.
+    pub(crate) async fn registration_guard(
+        &self,
+        node_id: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut registrations = self.registrations.lock();
+            if let Some(lock) = registrations.get(node_id).and_then(Weak::upgrade) {
+                lock
+            } else {
+                registrations.retain(|_, lock| lock.strong_count() > 0);
+                let lock = Arc::new(Mutex::new(()));
+                registrations.insert(node_id.to_owned(), Arc::downgrade(&lock));
+                lock
+            }
+        };
+        lock.lock_owned().await
     }
 
     /// Register a app node (ex: a csi node) with the control-plane.
